@@ -1,4 +1,4 @@
-import { UUID } from "../../models/types"
+import { SpecGroup, UUID } from "../../models/types"
 
 export class CreateProductDto {
     name: string
@@ -11,6 +11,7 @@ export class CreateProductDto {
     optionIds: number[]
     variants?: Variant[]
     priceDependOnColor?: boolean
+    specs?: SpecGroup[]
 }
 
 class Variant {

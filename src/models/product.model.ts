@@ -9,7 +9,7 @@ import {
   BelongsTo,
 } from 'sequelize-typescript'
 import { Category } from './category.model'
-import { UUID, Variant, OptionList } from './types'
+import { UUID, Variant, OptionList, SpecGroup } from './types'
 
 @Table({
   modelName: 'Products'
@@ -72,6 +72,17 @@ export class Product extends Model<Product> {
     defaultValue: []
   })
   declare variants: Variant[]
+
+  // Характеристики — таблицей, а не HTML: те же строки фронт отдаёт в фид
+  // Яндекс Товаров (<param>) и в разметку Product (additionalProperty).
+  // Колонку создаёт migration/20260928_add_product_specs.sql: synchronize
+  // новые колонки в существующую таблицу не добавляет.
+  @Column({
+    type: DataType.JSONB,
+    allowNull: false,
+    defaultValue: []
+  })
+  declare specs?: SpecGroup[]
 
   @Column({ type: DataType.DATE })
   @CreatedAt

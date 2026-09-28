@@ -1,6 +1,6 @@
 import { Transform } from "class-transformer"
 import { IsEnum, IsOptional, IsString } from "class-validator"
-import { UUID } from "src/models/types"
+import { SpecGroup, UUID } from "src/models/types"
 
 export class GetProductDto {
   
@@ -47,6 +47,7 @@ export class GetProductsResponseItemDto {
   options?: OptionList[]
   variants?: Variant[]
   priceDependOnColor?: boolean
+  specs?: SpecGroup[]
   isDeleted?: boolean
   createdAt?: Date
   updatedAt?: Date

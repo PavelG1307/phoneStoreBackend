@@ -4,7 +4,7 @@ import { Op, WhereOptions } from "sequelize"
 import { DEFAULT_LAZY_LOADING, DEFAULT_SORTING_PRODUCT } from "src/core/constants"
 import { Category } from "src/models/category.model"
 import { Product } from "../models/product.model"
-import { UUID } from "../models/types"
+import { SpecGroup, UUID } from "../models/types"
 import { CreateProductDto } from "./dto/create-product.dto"
 import { GetProductDto } from "./dto/get-product.dto"
 import { PrometheumService } from "src/prometheus/prometheum.service"
@@ -50,7 +50,30 @@ export class ProductService {
     }
   }
 
-  private static readonly UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
+  /**
+   * Приводит характеристики к форме [{ title, items: [{ name, value }] }]:
+   * обрезает пробелы, выбрасывает пустые строки и опустевшие группы.
+   * Всё, что на эту форму не похоже, отбрасывается — фронт и фид Яндекса
+   * берут структуру как есть, без своих проверок.
+   */
+  private static normalizeSpecs(raw: any): SpecGroup[] {
+    if (!Array.isArray(raw)) return []
+    const text = (value: any, max: number) => (
+      typeof value === 'string' || typeof value === 'number'
+        ? String(value).trim().slice(0, max)
+        : ''
+    )
+    return raw
+      .map((group) => ({
+        title: text(group?.title, 120),
+        items: (Array.isArray(group?.items) ? group.items : [])
+          .map((item) => ({ name: text(item?.name, 120), value: text(item?.value, 500) }))
+          .filter((item) => item.name && item.value),
+      }))
+      .filter((group) => group.items.length)
+  }
+
+  private static readonly UUID_REGEX =/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
 
   async get(identifier: string) {
     const isUuid = ProductService.UUID_REGEX.test(identifier)
@@ -99,6 +122,7 @@ export class ProductService {
       options: (product as Partial<Product>).options ?? [],
       variants: product.variants ?? [],
       priceDependOnColor: product.priceDependOnColor ?? true,
+      specs: ProductService.normalizeSpecs(product.specs),
       slug,
     }
     const newProduct = await this.productModel.create(createData, {
@@ -136,6 +160,11 @@ export class ProductService {
   async update(uuid: string, product: Partial<Product>) {
     if (!uuid) {
       throw new BadRequestException('UUID - обязательный параметр')
+    }
+    // Характеристики трогаем, только если их прислали: админка сохраняет
+    // карточку частями, и отсутствие поля не должно стирать таблицу.
+    if (product.specs !== undefined) {
+      product = { ...product, specs: ProductService.normalizeSpecs(product.specs) }
     }
     const [count, updatedProduct] = await this.productModel.update(product, {
       where: { uuid },

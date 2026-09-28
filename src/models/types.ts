@@ -27,3 +27,14 @@ class VariantOptionInfo {
     images?: string[]
     description?: string
 }
+
+export class SpecItem {
+    name: string
+    value: string
+}
+
+// Группа характеристик карточки: «Дисплей» → «Диагональ: 6,3 дюйма», …
+export class SpecGroup {
+    title: string
+    items: SpecItem[]
+}
