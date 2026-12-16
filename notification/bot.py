@@ -7,8 +7,11 @@ from logger import Logger
 from models import Order, Param, ParamTypes, OrderItem
 from pyrogram.types import InlineKeyboardButton, InlineKeyboardMarkup, WebAppInfo
 from email.message import EmailMessage
+from email.utils import formatdate, make_msgid
+from service.db import ensure_connection, reset_connection
 
 countNotifications = 0
+pendingDbAckUuids = set()
 
 def configureBotApp(config: Config):
     app = Client(
@@ -34,8 +37,14 @@ def start(config: Config, logger: Logger):
 
 
 def doPerformJob(config: Config, logger: Logger):
+    ensure_connection()
     emailToParam = Param.select().where(Param.id == ParamTypes.EMAIL_TO).get()
-    orders = Order.select().where(Order.isNotified == False)
+    orders = list(
+        Order.select()
+        .where(Order.isNotified == False)
+        .order_by(Order.createdAt.asc())
+        .limit(config.max_orders_per_cycle)
+    )
     count = 0
 
     if len(orders) == 0:
@@ -45,19 +54,58 @@ def doPerformJob(config: Config, logger: Logger):
     if len(recipients) == 0:
         raise Exception('EMAIL_TO is empty (Params.id=3)')
 
+    pendingOrders = []
     for order in orders:
-        try:
-            subject = getSubject(order)
-            text_body = getMessageText(order)
-            html_body = getMessageHtml(order)
-            sendEmailNotification(config, recipients, subject, text_body, html_body)
-            order.isNotified = True
-            order.save()
-            count += 1
-        except Exception as e:
-            logger.error(e)
-            continue
-        time.sleep(1)
+        if str(order.uuid) in pendingDbAckUuids:
+            if markOrderNotified(order.uuid, logger):
+                count += 1
+        else:
+            pendingOrders.append(order)
+
+    if len(pendingOrders) == 0:
+        return count
+
+    server = openSmtpConnection(config)
+    try:
+        for idx, order in enumerate(pendingOrders):
+            has_more = idx < len(pendingOrders) - 1
+            try:
+                if idx > 0:
+                    try:
+                        server.noop()
+                    except (smtplib.SMTPException, OSError):
+                        closeSmtpConnection(server)
+                        server = openSmtpConnection(config)
+
+                orderItems = list(OrderItem.select().where(OrderItem.orderUUID == order.uuid))
+                subject = getSubject(order)
+                text_body = getMessageText(order, orderItems)
+                html_body = getMessageHtml(order, orderItems)
+                refused = sendEmailMessage(server, config, recipients, subject, text_body, html_body)
+                if refused:
+                    logger.error(Exception(f'Partial SMTP refusal for order {order.uuid}: {refused}'))
+                markOrderNotified(order.uuid, logger)
+                count += 1
+            except (
+                smtplib.SMTPAuthenticationError,
+                smtplib.SMTPConnectError,
+                smtplib.SMTPDataError,
+                smtplib.SMTPServerDisconnected,
+                TimeoutError,
+                OSError,
+            ) as e:
+                logger.error(e)
+                break
+            except Exception as e:
+                logger.error(e)
+                if has_more and config.smtp_delay > 0:
+                    time.sleep(config.smtp_delay)
+                continue
+
+            if has_more and config.smtp_delay > 0:
+                time.sleep(config.smtp_delay)
+    finally:
+        closeSmtpConnection(server)
 
     return count
 
@@ -67,7 +115,20 @@ def sendNotification(app: Client, tgChatId: int, message: str):
     markup = InlineKeyboardMarkup([[button]])
     app.send_message(tgChatId, message, reply_markup=markup)
 
-def sendEmailNotification(config: Config, to_email: str, subject: str, body: str, html_body: str):
+def buildEmailMessage(smtp_from: str, recipients: list, subject: str, body: str, html_body: str):
+    msg = EmailMessage()
+    msg["From"] = smtp_from
+    msg["To"] = ", ".join(recipients)
+    msg["Subject"] = subject
+    msg["Date"] = formatdate(localtime=True)
+    domain = smtp_from.split("@", 1)[1] if smtp_from and "@" in smtp_from else None
+    msg["Message-ID"] = make_msgid(domain=domain)
+    msg.set_content(body)
+    if html_body:
+        msg.add_alternative(html_body, subtype="html")
+    return msg
+
+def openSmtpConnection(config: Config):
     if config.smtp_ssl:
         server = smtplib.SMTP_SSL(config.smtp_host, config.smtp_port, timeout=30)
     else:
@@ -78,37 +139,69 @@ def sendEmailNotification(config: Config, to_email: str, subject: str, body: str
             server.starttls()
         if config.smtp_user and config.smtp_password:
             server.login(config.smtp_user, config.smtp_password)
-        for recipient in to_email:
-            msg = EmailMessage()
-            msg["From"] = config.smtp_from
-            msg["To"] = recipient
-            msg["Subject"] = subject
-            msg.set_content(body)
-            if html_body:
-                msg.add_alternative(html_body, subtype="html")
-            server.send_message(msg)
+        return server
+    except Exception:
+        closeSmtpConnection(server)
+        raise
+
+def closeSmtpConnection(server):
+    if server is None:
+        return
+    try:
+        server.quit()
+    except Exception:
+        pass
+
+def sendEmailMessage(server, config: Config, recipients: list, subject: str, body: str, html_body: str):
+    msg = buildEmailMessage(config.smtp_from, recipients, subject, body, html_body)
+    return server.send_message(msg, from_addr=config.smtp_from, to_addrs=recipients)
+
+def sendEmailNotification(config: Config, to_email, subject: str, body: str, html_body: str = None):
+    recipients = parseRecipients(to_email) if isinstance(to_email, str) else list(to_email)
+    server = openSmtpConnection(config)
+    try:
+        return sendEmailMessage(server, config, recipients, subject, body, html_body)
     finally:
+        closeSmtpConnection(server)
+
+def markOrderNotified(order_uuid, logger: Logger) -> bool:
+    uuid_str = str(order_uuid)
+    try:
+        Order.update(isNotified=True).where(Order.uuid == order_uuid).execute()
+        pendingDbAckUuids.discard(uuid_str)
+        return True
+    except Exception as e:
+        logger.error(e)
         try:
-            server.quit()
-        except Exception:
-            pass
+            reset_connection()
+            Order.update(isNotified=True).where(Order.uuid == order_uuid).execute()
+            pendingDbAckUuids.discard(uuid_str)
+            return True
+        except Exception as retry_err:
+            logger.error(retry_err)
+            pendingDbAckUuids.add(uuid_str)
+            return False
 
 def parseRecipients(raw: str):
     if not raw:
         return []
     parts = raw.replace(';', ',').split(',')
     recipients = []
+    seen = set()
     for p in parts:
         email = p.strip()
-        if email:
+        key = email.lower()
+        if email and key not in seen:
+            seen.add(key)
             recipients.append(email)
     return recipients
 
 def getSubject(order: Order):
     return f'Новый заказ {order.uuid}'
 
-def getMessageText(order: Order):
-    orderItems = OrderItem.select().where(OrderItem.orderUUID == order.uuid)
+def getMessageText(order: Order, orderItems=None):
+    if orderItems is None:
+        orderItems = OrderItem.select().where(OrderItem.orderUUID == order.uuid)
     products = ''
     for item in orderItems:
         products += item.name
@@ -155,8 +248,9 @@ def moneyRub(value):
     except Exception:
         return f'{value} ₽'
 
-def getMessageHtml(order: Order):
-    orderItems = OrderItem.select().where(OrderItem.orderUUID == order.uuid)
+def getMessageHtml(order: Order, orderItems=None):
+    if orderItems is None:
+        orderItems = OrderItem.select().where(OrderItem.orderUUID == order.uuid)
 
     items_rows = ''
     for item in orderItems:

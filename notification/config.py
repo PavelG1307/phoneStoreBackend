@@ -27,6 +27,8 @@ class Config:
     smtp_from: str
     smtp_tls: bool
     smtp_ssl: bool
+    smtp_delay: float
+    max_orders_per_cycle: int
 
     def __init__(self, is_first_time=True):
         self.bot_token = self.getFromEnv('BOT_TOKEN')
@@ -51,6 +53,8 @@ class Config:
         self.smtp_from = self.getOrDefaultFromEnv('SMTP_FROM', self.smtp_user)
         self.smtp_tls = self.getOrDefaultFromEnv('SMTP_TLS', 'true').lower() == 'true'
         self.smtp_ssl = self.getOrDefaultFromEnv('SMTP_SSL', 'false').lower() == 'true'
+        self.smtp_delay = float(self.getOrDefaultFromEnv('SMTP_DELAY', '2'))
+        self.max_orders_per_cycle = int(self.getOrDefaultFromEnv('MAX_ORDERS_PER_CYCLE', '20'))
 
         if (is_first_time):
             config = {
@@ -74,6 +78,8 @@ class Config:
                 'smtp_from': self.smtp_from,
                 'smtp_tls': self.smtp_tls,
                 'smtp_ssl': self.smtp_ssl,
+                'smtp_delay': self.smtp_delay,
+                'max_orders_per_cycle': self.max_orders_per_cycle,
             }
             print(config)
 
